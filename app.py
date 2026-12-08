@@ -1,3 +1,7 @@
+import truststore
+truststore.inject_into_ssl()
+
+import hashlib
 import html
 import json
 import logging
@@ -13,6 +17,7 @@ warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 import chromadb
+import openai
 import streamlit as st
 from dotenv import load_dotenv
 from llama_index.core import (
@@ -32,17 +37,27 @@ from llama_index.vector_stores.chroma import ChromaVectorStore
 
 # הנתיבים יחסיים לקובץ הזה, ולכן אפשר להריץ מכל תיקייה.
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR / ".env", override=True)
 
 DB_PATH = BASE_DIR / "chroma_db_openai"
 SONGS_DIR = BASE_DIR / "songs"
 COLLECTION_NAME = "songs_openai"
+# טביעת אצבע של קובצי השירים שמהם נבנה המאגר, לזיהוי שינויים.
+FINGERPRINT_PATH = DB_PATH / "songs_fingerprint.json"
 
 EMBEDDING_MODEL = "text-embedding-3-small"
 CHAT_MODEL = "gpt-4o-mini"
+REQUEST_TIMEOUT = 60  # שניות
+MAX_RETRIES = 3
 
 TOP_K = 5
+MAX_SEARCH_QUERIES = 5
+# כמה שורות מתחילת כל קובץ נכנסות לרשימת השירים (שם השיר, זמר וכו').
+CATALOG_HEADER_LINES = 3
+CATALOG_LINE_LENGTH = 80
+CREDIT_WORDS = ("זמר", "מבצע", "ביצוע", "אמן", "artist", "singer", "performer")
 MAX_HISTORY_MESSAGES = 6
+MAX_QUESTION_LENGTH = 1000
 
 NO_ANSWER = "אין לי מספיק מידע כדי לענות על השאלה."
 
@@ -53,7 +68,7 @@ AVATARS = {
 
 REWRITE_PROMPT = """
 אתה רכיב שמנסח מחדש שאלות לצורך חיפוש במאגר מסמכים.
-החזר שאילתת חיפוש אחת, עצמאית וברורה, ששומרת על כוונת ההודעה האחרונה.
+החזר שאילתת חיפוש עצמאית וברורה, ששומרת על כוונת ההודעה האחרונה.
 
 כללים:
 1. השתמש בהיסטוריה רק כדי להבין למה המשתמש מתייחס.
@@ -64,7 +79,9 @@ REWRITE_PROMPT = """
    והבהר שמדובר בבקשת המשך של אותו טקסט.
 5. אל תענה על השאלה.
 6. אל תמציא שמות, כותרות, מילים או עובדות שאינן מופיעות בהיסטוריה.
-7. החזר רק את שאילתת החיפוש, ללא הסברים, מירכאות או כותרת.
+7. אם השאלה מתייחסת לכמה שירים, כתוב שאילתה נפרדת לכל שיר, כל אחת
+   בשורה משלה, עם שם השיר. אחרת, כתוב שאילתה אחת בשורה אחת.
+8. החזר רק את השאילתות, ללא הסברים, מספור, מירכאות או כותרת.
 """
 
 ANSWER_PROMPT = f"""
@@ -81,13 +98,18 @@ ANSWER_PROMPT = f"""
 - החזר ב-source_ids רק מספרי מקורות שמופיעים במפורש במסמכים.
 - בחר רק קטעים שתומכים ישירות בתשובה.
 - אל תכלול קטע רק משום שהוא הופיע בתוצאות החיפוש.
+- מקור 0 הוא רשימת כל השירים במאגר, עם השורות הראשונות של כל קובץ.
+  השתמש בו לשאלות על מספר השירים, על רשימתם או על שירים של זמר מסוים.
+- אם אפשר לענות רק על חלק מהשאלה, ענה עליו וציין מה חסר.
+- אם שואלים על פזמון שאינו מסומן בשיר, אפשר להביא את הקטע שחוזר בו
+  ולציין שהזיהוי הוא לפי החזרה.
 - אם אין מספיק מידע, החזר:
   {{"answer": "{NO_ANSWER}", "source_ids": []}}
 """
 
 
 # =========================================================
-# חיבור למודלים ולמאגר
+# קובצי השירים וזיהוי שינויים
 # =========================================================
 
 def list_song_files():
@@ -100,15 +122,72 @@ def list_song_files():
     )
 
 
+def song_summary(path):
+    """שם הקובץ, תחילת התוכן ושורות שבהן רשום הזמר."""
+    if path.suffix.lower() not in (".txt", ".md"):
+        return path.stem
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return path.stem
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    selected = lines[:CATALOG_HEADER_LINES] + [
+        line for line in lines[CATALOG_HEADER_LINES:]
+        if ":" in line and line.lower().startswith(CREDIT_WORDS)
+    ]
+    return " | ".join(
+        [path.stem, *(line[:CATALOG_LINE_LENGTH] for line in selected)]
+    )
+
+
+def build_catalog(song_files):
+    """רשימת כל השירים, לשאלות שהחיפוש בקטעים לא יכול לענות עליהן."""
+    rows = [
+        f"{number}. {song_summary(path)}"
+        for number, path in enumerate(song_files, start=1)
+    ]
+    return "\n".join([f"מספר השירים במאגר: {len(song_files)}", *rows])
+
+
+def songs_fingerprint(song_files):
+    """מזהה קצר שמשתנה כשמוסיפים, מוחקים או עורכים קובץ."""
+    entries = [
+        [p.name, p.stat().st_size, p.stat().st_mtime_ns] for p in song_files
+    ]
+    return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
+
+
+def save_fingerprint(song_files):
+    FINGERPRINT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    FINGERPRINT_PATH.write_text(songs_fingerprint(song_files))
+
+
+def index_is_outdated(song_files):
+    """True אם השירים השתנו מאז שהמאגר נבנה."""
+    if not FINGERPRINT_PATH.exists():
+        # מאגר ישן שנבנה לפני שנשמרה טביעת אצבע - אין לנו דרך לדעת.
+        return False
+    return FINGERPRINT_PATH.read_text().strip() != songs_fingerprint(song_files)
+
+
+# =========================================================
+# חיבור למודלים ולמאגר
+# =========================================================
+
 def build_index(client, collection, embed_model):
     """קורא את השירים ושומר אותם ב-ChromaDB."""
-    if not list_song_files():
+    song_files = list_song_files()
+    if not song_files:
         raise FileNotFoundError(
             f"לא נמצאו קבצים בתיקיית השירים: {SONGS_DIR}. "
             "יש להכניס אליה קבצים ולרענן את הדף."
         )
 
-    documents = SimpleDirectoryReader(input_dir=str(SONGS_DIR)).load_data()
+    # טוענים בדיוק את הקבצים שנספרו, כדי שהספירה והמאגר יתאימו.
+    documents = SimpleDirectoryReader(
+        input_files=[str(p) for p in song_files]
+    ).load_data()
 
     # חובה להעביר את המאגר דרך StorageContext. העברה ישירה של vector_store
     # ל-from_documents אינה נשמרת ב-ChromaDB אלא רק בזיכרון.
@@ -116,7 +195,7 @@ def build_index(client, collection, embed_model):
         vector_store=ChromaVectorStore(chroma_collection=collection)
     )
     try:
-        return VectorStoreIndex.from_documents(
+        index = VectorStoreIndex.from_documents(
             documents,
             storage_context=storage_context,
             embed_model=embed_model,
@@ -125,6 +204,9 @@ def build_index(client, collection, embed_model):
         # לא משאירים מאגר חלקי, שייראה תקין בהפעלה הבאה.
         client.delete_collection(COLLECTION_NAME)
         raise
+
+    save_fingerprint(song_files)
+    return index
 
 
 @st.cache_resource(show_spinner="המאגר נטען...")
@@ -136,8 +218,19 @@ def get_clients():
             "ובו השורה OPENAI_API_KEY=המפתח"
         )
 
-    embed_model = OpenAIEmbedding(model=EMBEDDING_MODEL, api_key=api_key)
-    llm = OpenAI(model=CHAT_MODEL, api_key=api_key, temperature=0)
+    embed_model = OpenAIEmbedding(
+        model=EMBEDDING_MODEL,
+        api_key=api_key,
+        timeout=REQUEST_TIMEOUT,
+        max_retries=MAX_RETRIES,
+    )
+    llm = OpenAI(
+        model=CHAT_MODEL,
+        api_key=api_key,
+        temperature=0,
+        timeout=REQUEST_TIMEOUT,
+        max_retries=MAX_RETRIES,
+    )
 
     client = chromadb.PersistentClient(path=str(DB_PATH))
     collection = client.get_or_create_collection(
@@ -153,7 +246,9 @@ def get_clients():
             embed_model=embed_model,
         )
 
-    return index, llm, collection, client
+    # ה-retriever נוצר פעם אחת ולא בכל שאלה.
+    retriever = index.as_retriever(similarity_top_k=TOP_K)
+    return retriever, llm, collection, client
 
 
 # =========================================================
@@ -187,22 +282,38 @@ def rewrite_followup_question(question, history, llm):
         logging.exception("שכתוב השאלה נכשל")
         return question
 
-    return rewritten if 0 < len(rewritten) <= 1000 else question
+    return rewritten if 0 < len(rewritten) <= MAX_QUESTION_LENGTH else question
 
 
-def search_documents(question, index):
-    results = index.as_retriever(similarity_top_k=TOP_K).retrieve(question)
-
+def search_documents(search_question, retriever, song_files):
+    """רשימת השירים (מקור 0) ואחריה הקטעים שנמצאו לכל שאילתה."""
     documents = []
-    for result in results:
-        text = result.node.get_content().strip()
-        if text:
-            metadata = result.node.metadata
+    if song_files:
+        documents.append({
+            "id": "0",
+            "text": build_catalog(song_files),
+            "source": "רשימת השירים במאגר",
+        })
+
+    # כל שורה היא שאילתה נפרדת, כדי ששאלה על כמה שירים תמצא את כולם.
+    queries = [q.strip() for q in search_question.splitlines() if q.strip()]
+    if len(queries) > MAX_SEARCH_QUERIES:
+        queries = [search_question]
+
+    seen = set()
+    for query in queries:
+        for result in retriever.retrieve(query):
+            text = result.node.get_content().strip()
+            if not text or result.node.node_id in seen:
+                continue
+            seen.add(result.node.node_id)
             documents.append({
                 # מספר קצר: קל למודל להעתיק אותו במדויק.
-                "id": str(len(documents) + 1),
+                "id": str(len(seen)),
                 "text": text,
-                "source": str(metadata.get("file_name") or "מקור לא ידוע"),
+                "source": str(
+                    result.node.metadata.get("file_name") or "מקור לא ידוע"
+                ),
             })
     return documents
 
@@ -212,9 +323,13 @@ def parse_answer(raw_response, documents):
     try:
         data = json.loads(raw_response)
     except json.JSONDecodeError:
+        logging.error("המודל החזיר JSON לא תקין: %r", raw_response[:300])
         return NO_ANSWER, []
 
-    answer = data.get("answer") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return NO_ANSWER, []
+
+    answer = data.get("answer")
     if not isinstance(answer, str) or not answer.strip():
         return NO_ANSWER, []
 
@@ -225,9 +340,15 @@ def parse_answer(raw_response, documents):
     source_ids = data.get("source_ids")
     if not isinstance(source_ids, list):
         source_ids = []
-    selected = {str(source_id) for source_id in source_ids}
+    selected = {str(source_id).strip() for source_id in source_ids}
+    sources = [doc for doc in documents if doc["id"] in selected]
 
-    return answer, [doc for doc in documents if doc["id"] in selected]
+    # תשובה שאינה נשענת על אף קטע אמיתי מהמאגר - כנראה הומצאה.
+    if not sources:
+        return NO_ANSWER, []
+
+    # רשימת השירים (מקור 0) משמשת את המודל בלבד ואינה מוצגת למשתמש.
+    return answer, [doc for doc in sources if doc["id"] != "0"]
 
 
 def generate_answer(question, search_question, documents, history, llm):
@@ -262,6 +383,17 @@ def generate_answer(question, search_question, documents, history, llm):
     # response_format מחייב את המודל להחזיר JSON תקין.
     response = llm.chat(messages, response_format={"type": "json_object"})
     return parse_answer(response.message.content or "", documents)
+
+
+def friendly_error(error):
+    """הודעת שגיאה מובנת למשתמש במקום הודעה טכנית."""
+    if isinstance(error, openai.AuthenticationError):
+        return "מפתח ה-API של OpenAI אינו תקין. יש לבדוק את קובץ ה-.env."
+    if isinstance(error, openai.RateLimitError):
+        return "חרגת ממכסת הבקשות או מיתרת החשבון ב-OpenAI. אפשר לנסות שוב בעוד רגע."
+    if isinstance(error, (openai.APIConnectionError, openai.APITimeoutError)):
+        return "אין חיבור ל-OpenAI כרגע. יש לבדוק את החיבור לאינטרנט ולנסות שוב."
+    return f"לא התקבלה תשובה. אפשר לנסות שוב. ({type(error).__name__}: {error})"
 
 
 # =========================================================
@@ -302,7 +434,6 @@ h1 { font-size: 2.4rem !important; }
 [data-testid="stElementContainer"]:has(.assistant-marker) { display: none; }
 
 .excerpt {
-    white-space: pre-line;
     line-height: 1.7;
     max-height: 16rem;
     overflow-y: auto;
@@ -326,11 +457,22 @@ def show_message(msg):
 
 def show_sources(sources):
     """שם כל מקור, ובלחיצה - הקטע שעליו נשענה התשובה."""
+    # כמה קטעים מאותו קובץ מקבלים מספור, כדי שהכותרות לא ייראו כפולות.
+    counts = {}
     for doc in sources:
-        with st.expander(doc["source"], icon=":material/description:"):
+        counts[doc["source"]] = counts.get(doc["source"], 0) + 1
+
+    seen = {}
+    for doc in sources:
+        title = doc["source"]
+        if counts[title] > 1:
+            seen[title] = seen.get(title, 0) + 1
+            title = f"{title} (קטע {seen[title]})"
+
+        with st.expander(title, icon=":material/description:"):
+            excerpt = html.escape(doc["text"]).replace("\n", "<br>")
             st.markdown(
-                f'<div class="excerpt">{html.escape(doc["text"])}</div>'
-                .replace("\n", "<br>"),
+                f'<div class="excerpt">{excerpt}</div>',
                 unsafe_allow_html=True,
             )
 
@@ -354,6 +496,12 @@ def show_sidebar(song_files, collection, client):
         st.markdown(
             f"{len(song_files)} קבצים, {collection.count()} קטעים לחיפוש"
         )
+        if song_files and index_is_outdated(song_files):
+            st.warning(
+                "קובצי השירים השתנו מאז שהמאגר נבנה. "
+                "כדי שהתשובות יתבססו על הגרסה העדכנית, יש לבנות מחדש.",
+                icon=":material/sync_problem:",
+            )
         if song_files:
             with st.expander("רשימת הקבצים"):
                 for path in song_files:
@@ -377,6 +525,7 @@ def show_sidebar(song_files, collection, client):
                     st.error("תיקיית השירים ריקה, ולכן המאגר לא נמחק.")
                 else:
                     client.delete_collection(COLLECTION_NAME)
+                    FINGERPRINT_PATH.unlink(missing_ok=True)
                     get_clients.clear()
                     st.session_state.messages = []
                     st.rerun()
@@ -400,9 +549,10 @@ def main():
     st.session_state.setdefault("messages", [])
 
     try:
-        index, llm, collection, client = get_clients()
+        retriever, llm, collection, client = get_clients()
     except Exception as e:
-        st.error(f"שגיאה באתחול המערכת: {e}")
+        logging.exception("אתחול המערכת נכשל")
+        st.error(f"שגיאה באתחול המערכת: {friendly_error(e)}")
         st.stop()
 
     song_files = list_song_files()
@@ -411,7 +561,9 @@ def main():
     for msg in st.session_state.messages:
         show_message(msg)
 
-    question = st.chat_input("מה לחפש בשירים?")
+    question = st.chat_input(
+        "מה לחפש בשירים?", max_chars=MAX_QUESTION_LENGTH
+    )
 
     if not st.session_state.messages and not question:
         welcome = st.empty()
@@ -420,6 +572,7 @@ def main():
         if question:
             welcome.empty()
 
+    question = (question or "").strip()
     if not question:
         return
 
@@ -430,13 +583,16 @@ def main():
     try:
         with st.spinner("מחפש תשובה בשירים..."):
             search_question = rewrite_followup_question(question, history, llm)
-            documents = search_documents(search_question, index)
+            documents = search_documents(
+                search_question, retriever, song_files
+            )
             answer, sources = generate_answer(
                 question, search_question, documents, history, llm
             )
     except Exception as e:
         # השאלה לא נשמרת בהיסטוריה, ואפשר פשוט לשלוח אותה שוב.
-        st.error(f"לא התקבלה תשובה. אפשר לנסות שוב. ({type(e).__name__}: {e})")
+        logging.exception("יצירת התשובה נכשלה")
+        st.error(friendly_error(e))
         return
 
     assistant_message = {
