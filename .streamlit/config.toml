@@ -1,0 +1,13 @@
+[theme]
+base = "light"
+primaryColor = "#1f5c50"
+backgroundColor = "#f3f7f5"
+secondaryBackgroundColor = "#e3ece8"
+textColor = "#18302b"
+borderColor = "#c9d6d1"
+baseRadius = "0.6rem"
+font = "Assistant:https://fonts.googleapis.com/css2?family=Assistant:wght@400;600;700&display=swap, sans-serif"
+headingFont = "'Frank Ruhl Libre':https://fonts.googleapis.com/css2?family=Frank+Ruhl+Libre:wght@500;700&display=swap, serif"
+
+[browser]
+gatherUsageStats = false
