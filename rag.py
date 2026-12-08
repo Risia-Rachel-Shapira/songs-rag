@@ -61,6 +61,13 @@ MAX_HISTORY_MESSAGES = 6
 MAX_QUESTION_LENGTH = 1000
 
 CATALOG_ID = "0"
+# הודעות קצרות שאינן שאלה, ומקבלות תשובה קבועה בלי לפנות למודל.
+SMALL_TALK = {
+    "תודה": "בשמחה! אפשר להמשיך לשאול על השירים שבמאגר.",
+    "שלום": "שלום! מה תרצו לדעת על השירים שבמאגר?",
+    "היי": "שלום! מה תרצו לדעת על השירים שבמאגר?",
+}
+MAX_SMALL_TALK_WORDS = 3
 NO_ANSWER = "אין לי מספיק מידע כדי לענות על השאלה."
 
 REWRITE_PROMPT = """
@@ -69,6 +76,7 @@ REWRITE_PROMPT = """
 כללים:
 1. אם השאלה עצמאית וברורה, החזר אותה ללא שינוי.
 2. החלף כינויים והתייחסויות לשיחה בשמות המתאימים מההיסטוריה.
+   כינוי ביחיד ("הוא", "השיר הזה") מתייחס רק לשיר האחרון שדובר בו.
 3. אם השאלה מתייחסת לכמה שירים, כתוב שאילתה לכל שיר בשורה נפרדת,
    עם שם השיר. אחרת, כתוב שורה אחת.
 4. אם מבקשים להמשיך ציטוט, שמור את מילות הציטוט.
@@ -88,6 +96,8 @@ ANSWER_PROMPT = f"""
 - ציין ב-source_ids רק מקורות שתומכים ישירות בתשובה.
 - מקור {CATALOG_ID} הוא רשימת כל השירים והזמרים. השתמש בו לספירה ולרשימות.
   אם התשובה מזכירה שירים מסוימים, ציין גם קטעים שלהם אם סופקו.
+- אם בנוסח החיפוש מופיע שם של שיר, ענה רק עליו ולא על שירים קודמים בשיחה.
+- הזמר רשום בכותרת של כל קטע. בשאלה על הזמר של שיר, ציין קטע מהשיר.
 - אם אפשר לענות רק על חלק מהשאלה, ענה עליו וציין מה חסר.
 - אם אין מספיק מידע, החזר:
   {{"answer": "{NO_ANSWER}", "source_ids": []}}
@@ -290,6 +300,10 @@ class SongsRAG:
 
     def ask(self, question, history=()):
         """מחזיר את התשובה ואת הקטעים שעליהם היא נשענת."""
+        reply = small_talk_reply(question)
+        if reply:
+            return reply, []
+
         songs = load_songs()
         search_question = self._rewrite(question, history)
         documents = self._search(search_question, songs)
@@ -393,6 +407,14 @@ def history_messages(history):
         ChatMessage(role=msg["role"], content=msg["content"])
         for msg in list(history)[-MAX_HISTORY_MESSAGES:]
     ]
+
+
+def small_talk_reply(message):
+    """תשובה לברכה או לתודה, או None אם זו שאלה רגילה."""
+    words = normalize(message).split()
+    if "?" in message or not 0 < len(words) <= MAX_SMALL_TALK_WORDS:
+        return None
+    return SMALL_TALK.get(words[0])
 
 
 def normalize(text):
