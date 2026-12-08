@@ -1,0 +1,21 @@
+# סודות - לעולם לא מעלים
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# מאגר הווקטורים - נבנה מחדש אוטומטית
+chroma_db*/
+
+# סביבה וקבצים זמניים של Python
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+
+# עורכים ומערכת הפעלה
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
