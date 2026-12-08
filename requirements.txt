@@ -5,3 +5,5 @@ llama-index-core==0.14.26
 llama-index-embeddings-openai==0.8.0
 llama-index-llms-openai==0.9.1
 llama-index-vector-stores-chroma==0.7.0
+openai==3.66.0
+truststore==0.10.5
